@@ -1,0 +1,208 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+
+title C4 Container Diagram - AdScale (промежуточное решение через 3 месяца)
+
+' ====================== Акторы и внешние системы ======================
+Person(advertiser, "Рекламодатель", "Управляет кампаниями и бюджетами")
+Person_Ext(endUser, "Пользователь сайта/приложения", "Просматривает рекламу, кликает")
+
+System_Ext(dspPartner, "DSP-партнёр (новый)", "Bid requests/responses по OpenRTB, +20% трафика")
+System_Ext(paymentGateway, "Платёжный шлюз", "Пополнение бюджетов")
+
+' ====================== Точка входа ======================
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+
+title C4 Container Diagram - AdScale (промежуточное решение через 3 месяца)
+
+' ====================== Акторы и внешние системы ======================
+Person(advertiser, "Рекламодатель", "Управляет кампаниями и бюджетами")
+Person_Ext(endUser, "Пользователь сайта/приложения", "Просматривает рекламу, кликает")
+
+System_Ext(dspPartner, "DSP-партнёр (новый)", "Bid requests/responses по OpenRTB, +20% трафика")
+System_Ext(paymentGateway, "Платёжный шлюз", "Пополнение бюджетов")
+
+' ====================== Точка входа ======================
+Container(apiGateway, "API Gateway", "Envoy / Kong", "Единая точка входа, маршрутизация, rate limiting, TLS. Основа Strangler Fig") <<Infra>>
+
+' ====================== Извлечённый hot path ======================
+System_Boundary(extracted, "Извлечено из монолита (Strangler Fig, шаг 1)") {
+    Container(biddingService, "Bidding Service", "C++ / Go", "Ad Server + Auction Engine: приём bid request, таргетинг, аукцион. Масштабируется горизонтально") <<Critical Path>>
+}
+
+' ====================== Кэш и очередь ======================
+ContainerDb(redis, "Redis", "Redis", "Кэш горячих данных: таргетинг, кампании, остатки бюджета") <<Infra>>
+ContainerQueue(kafka, "Apache Kafka", "Kafka", "Шина событий показов/кликов.") <<Infra>>
+
+Container(statsConsumer, "Stats Consumer", "Python / Go", "Читает события из Kafka, пишет в БД батчами") 
+
+' ====================== Остаток модульного монолита ======================
+System_Boundary(monolith, "Модульный монолит (остаток)") {
+    Container(deliveryService, "Delivery Service (модуль)", "Node.js", "Формирование объявлений и response")
+    Container(financialService, "Financial Service (модуль)", "Go", "Списания, счета, балансы")
+    Container(analyticsService, "Analytics Service (модуль)", "Python", "Отчёты и аналитика")
+    Container(adCabinet, "Advertiser Dashboard (модуль)", "Node.js", "Web UI: кампании, отчётность")
+}
+
+' ====================== Базы данных ======================
+ContainerDb(postgresPrimary, "PostgreSQL Primary", "PostgreSQL", "OLTP: кампании, ставки, финансы, события (батч)")
+ContainerDb(postgresReplica, "PostgreSQL Read-Replica", "PostgreSQL", "Аналитика и отчёты - снято с primary")
+
+' ====================== Связи: вход ======================
+Rel(dspPartner, apiGateway, "Bid requests / responses", "HTTPS / OpenRTB")
+Rel(endUser, deliveryService, "Просмотр рекламы и клики", "HTTPS")
+Rel(advertiser, apiGateway, "Управление кампаниями", "HTTPS")
+Rel(apiGateway, biddingService, "Маршрутизация bid requests", "gRPC / HTTP")
+Rel(apiGateway, adCabinet, "API кабинета", "HTTPS")
+Rel(adCabinet, paymentGateway, "Пополнение бюджета", "HTTPS / REST")
+
+' ====================== Hot path ======================
+Rel(biddingService, redis, "Чтение горячих данных (вместо БД)", "RESP / async")
+Rel(biddingService, deliveryService, "Победитель аукциона", "HTTP / internal")
+Rel(deliveryService, kafka, "Публикация показов/кликов (async)", "produce")
+
+' ====================== События ======================
+Rel(kafka, statsConsumer, "Потребление событий", "consume")
+Rel(statsConsumer, postgresPrimary, "Батч-запись событий", "bulk insert")
+
+' ====================== БД ======================
+Rel(biddingService, postgresPrimary, "Прогрев/обновление кэша (вне hot path)", "SQL / async")
+Rel(financialService, postgresPrimary, "Транзакции и балансы", "SQL")
+Rel(adCabinet, postgresPrimary, "CRUD", "SQL")
+Rel(analyticsService, postgresReplica, "Тяжёлые запросы (на реплике)", "SQL")
+Rel(postgresPrimary, postgresReplica, "Репликация", "streaming")
+
+
+@enduml@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+
+title C4 Container Diagram - AdScale (промежуточное решение через 3 месяца)
+
+' ====================== Акторы и внешние системы ======================
+Person(advertiser, "Рекламодатель", "Управляет кампаниями и бюджетами")
+Person_Ext(endUser, "Пользователь сайта/приложения", "Просматривает рекламу, кликает")
+
+System_Ext(dspPartner, "DSP-партнёр (новый)", "Bid requests/responses по OpenRTB, +20% трафика")
+System_Ext(paymentGateway, "Платёжный шлюз", "Пополнение бюджетов")
+
+' ====================== Точка входа ======================
+Container(apiGateway, "API Gateway", "Envoy / Kong", "Единая точка входа, маршрутизация, rate limiting, TLS. Основа Strangler Fig") <<Infra>>
+
+' ====================== Извлечённый hot path ======================
+System_Boundary(extracted, "Извлечено из монолита (Strangler Fig, шаг 1)") {
+    Container(biddingService, "Bidding Service", "C++ / Go", "Ad Server + Auction Engine: приём bid request, таргетинг, аукцион. Масштабируется горизонтально") <<Critical Path>>
+}
+
+' ====================== Кэш и очередь ======================
+ContainerDb(redis, "Redis", "Redis", "Кэш горячих данных: таргетинг, кампании, остатки бюджета") <<Infra>>
+ContainerQueue(kafka, "Apache Kafka", "Kafka", "Шина событий показов/кликов. Развязка записи от hot path") <<Infra>>
+
+Container(statsConsumer, "Stats Consumer", "Python / Go", "Читает события из Kafka, пишет в БД батчами") 
+
+' ====================== Остаток модульного монолита ======================
+System_Boundary(monolith, "Модульный монолит (остаток)") {
+    Container(deliveryService, "Delivery Service (модуль)", "Node.js", "Формирование объявлений и response")
+    Container(financialService, "Financial Service (модуль)", "Go", "Списания, счета, балансы")
+    Container(analyticsService, "Analytics Service (модуль)", "Python", "Отчёты и аналитика")
+    Container(adCabinet, "Advertiser Dashboard (модуль)", "Node.js", "Web UI: кампании, отчётность")
+}
+
+' ====================== Базы данных ======================
+ContainerDb(postgresPrimary, "PostgreSQL Primary", "PostgreSQL", "OLTP: кампании, ставки, финансы, события (батч)")
+ContainerDb(postgresReplica, "PostgreSQL Read-Replica", "PostgreSQL", "Аналитика и отчёты - снято с primary")
+
+' ====================== Связи: вход ======================
+Rel(dspPartner, apiGateway, "Bid requests / responses", "HTTPS / OpenRTB")
+Rel(endUser, deliveryService, "Просмотр рекламы и клики", "HTTPS")
+Rel(advertiser, apiGateway, "Управление кампаниями", "HTTPS")
+Rel(apiGateway, biddingService, "Маршрутизация bid requests", "gRPC / HTTP")
+Rel(apiGateway, adCabinet, "API кабинета", "HTTPS")
+Rel(adCabinet, paymentGateway, "Пополнение бюджета", "HTTPS / REST")
+
+' ====================== Hot path ======================
+Rel(biddingService, redis, "Чтение горячих данных (вместо БД)", "RESP / async")
+Rel(biddingService, deliveryService, "Победитель аукциона", "HTTP / internal")
+Rel(deliveryService, kafka, "Публикация показов/кликов (async)", "produce")
+
+' ====================== События ======================
+Rel(kafka, statsConsumer, "Потребление событий", "consume")
+Rel(statsConsumer, postgresPrimary, "Батч-запись событий", "bulk insert")
+
+' ====================== БД ======================
+Rel(biddingService, postgresPrimary, "Прогрев/обновление кэша (вне hot path)", "SQL / async")
+Rel(financialService, postgresPrimary, "Транзакции и балансы", "SQL")
+Rel(adCabinet, postgresPrimary, "CRUD", "SQL")
+Rel(analyticsService, postgresReplica, "Тяжёлые запросы (на реплике)", "SQL")
+Rel(postgresPrimary, postgresReplica, "Репликация", "streaming")
+
+
+' ====================== Легенда ======================
+legend right
+  <#00AA00> **Цель: 18 000 RPS**, P95 ≤ 100 ms, без сбоев модуля ставок
+  <#00AA00> Добавлены: API Gateway, Redis, Kafka, read-replica
+  <#00AA00> Извлечён Bidding Service (Strangler Fig, шаг 1)
+  <#FF7700> Delivery/Financial/Analytics/Cabinet - пока модульный монолит
+  <#888888> Срок: 3 месяца, непрерывность бизнеса
+endlegend
+@enduml(apiGateway, "API Gateway", "Envoy / Kong", "Единая точка входа, маршрутизация, rate limiting, TLS. Основа Strangler Fig") <<Infra>>
+
+' ====================== Извлечённый hot path ======================
+System_Boundary(extracted, "Извлечено из монолита (Strangler Fig, шаг 1)") {
+    Container(biddingService, "Bidding Service", "C++ / Go", "Ad Server + Auction Engine: приём bid request, таргетинг, аукцион. Масштабируется горизонтально") <<Critical Path>>
+}
+
+' ====================== Кэш и очередь ======================
+ContainerDb(redis, "Redis", "Redis", "Кэш горячих данных: таргетинг, кампании, остатки бюджета") <<Infra>>
+ContainerQueue(kafka, "Apache Kafka", "Kafka", "Шина событий показов/кликов. Развязка записи от hot path") <<Infra>>
+
+Container(statsConsumer, "Stats Consumer", "Python / Go", "Читает события из Kafka, пишет в БД батчами") 
+
+' ====================== Остаток модульного монолита ======================
+System_Boundary(monolith, "Модульный монолит (остаток)") {
+    Container(deliveryService, "Delivery Service (модуль)", "Node.js", "Формирование объявлений и response")
+    Container(financialService, "Financial Service (модуль)", "Go", "Списания, счета, балансы")
+    Container(analyticsService, "Analytics Service (модуль)", "Python", "Отчёты и аналитика")
+    Container(adCabinet, "Advertiser Dashboard (модуль)", "Node.js", "Web UI: кампании, отчётность")
+}
+
+' ====================== Базы данных ======================
+ContainerDb(postgresPrimary, "PostgreSQL Primary", "PostgreSQL", "OLTP: кампании, ставки, финансы, события (батч)")
+ContainerDb(postgresReplica, "PostgreSQL Read-Replica", "PostgreSQL", "Аналитика и отчёты - снято с primary")
+
+' ====================== Связи: вход ======================
+Rel(dspPartner, apiGateway, "Bid requests / responses", "HTTPS / OpenRTB")
+Rel(endUser, deliveryService, "Просмотр рекламы и клики", "HTTPS")
+Rel(advertiser, apiGateway, "Управление кампаниями", "HTTPS")
+Rel(apiGateway, biddingService, "Маршрутизация bid requests", "gRPC / HTTP")
+Rel(apiGateway, adCabinet, "API кабинета", "HTTPS")
+Rel(adCabinet, paymentGateway, "Пополнение бюджета", "HTTPS / REST")
+
+' ====================== Hot path ======================
+Rel(biddingService, redis, "Чтение горячих данных (вместо БД)", "RESP / async")
+Rel(biddingService, deliveryService, "Победитель аукциона", "HTTP / internal")
+Rel(deliveryService, kafka, "Публикация показов/кликов (async)", "produce")
+
+' ====================== События ======================
+Rel(kafka, statsConsumer, "Потребление событий", "consume")
+Rel(statsConsumer, postgresPrimary, "Батч-запись событий", "bulk insert")
+
+' ====================== БД ======================
+Rel(biddingService, postgresPrimary, "Прогрев/обновление кэша (вне hot path)", "SQL / async")
+Rel(financialService, postgresPrimary, "Транзакции и балансы", "SQL")
+Rel(adCabinet, postgresPrimary, "CRUD", "SQL")
+Rel(analyticsService, postgresReplica, "Тяжёлые запросы (на реплике)", "SQL")
+Rel(postgresPrimary, postgresReplica, "Репликация", "streaming")
+
+
+
+@enduml

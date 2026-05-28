@@ -1,0 +1,85 @@
+@startuml
+title Sequence — Паттерны надёжности при деградации зависимостей
+
+autonumber
+skinparam responseMessageBelowArrow true
+
+actor "DSP-партнёр" as DSP
+participant "API Gateway" as GW
+participant "Bidding Service" as BID
+participant "Circuit Breaker\n(Delivery)" as CB
+participant "Delivery Service" as DEL
+database "Redis" as REDIS
+participant "Local Cache\n(fallback)" as LC
+queue "Kafka" as KAFKA
+participant "Financial\nService" as FIN
+
+== Сценарий 1: Delivery деградировал — Circuit Breaker + no-bid ==
+
+DSP -> GW : BidRequest (tmax=80ms)
+GW -> BID : RunAuction (deadline)
+activate BID
+BID -> REDIS : кандидаты + бюджет
+REDIS --> BID : ok
+BID -> CB : BuildCreative?
+activate CB
+alt Цепь CLOSED, но Delivery медленный
+  CB -> DEL : BuildCreative (timeout)
+  DEL --> CB : timeout / 5xx
+  CB -> CB : счётчик ошибок ++ → порог превышен
+  CB -> CB : перейти в OPEN
+else Цепь уже OPEN
+  CB --> BID : мгновенный отказ (без ожидания)
+end
+deactivate CB
+BID -> BID : Fallback: данные собрать нельзя
+BID --> GW : 204 No-Bid (в порог tmax)
+deactivate BID
+GW --> DSP : 204 No-Bid
+note over CB : Half-Open через cooldown:\nпробный запрос → при успехе CLOSED
+
+== Сценарий 2: Redis-промах — fallback на кэш/дефолт ==
+
+DSP -> GW : BidRequest
+GW -> BID : RunAuction
+activate BID
+BID -> REDIS : горячие данные
+REDIS --> BID : промах / деградация
+BID -> LC : последняя валидная ставка/конфиг?
+activate LC
+alt Кэш есть
+  LC --> BID : кэшированная ставка
+else Кэша нет
+  LC --> BID : дефолтная (консервативная) ставка
+end
+deactivate LC
+BID --> GW : BidResponse (fallback)
+deactivate BID
+GW --> DSP : 200 OK
+
+== Сценарий 3: Идемпотентность списания (at-least-once Kafka) ==
+
+BID -> KAFKA : impression.event (win_token=W1)
+KAFKA -> FIN : доставка #1 (win_token=W1)
+activate FIN
+FIN -> FIN : INSERT по уникальному win_token → списание
+deactivate FIN
+KAFKA -> FIN : доставка #2 (ДУБЛЬ, win_token=W1)
+activate FIN
+FIN -> FIN : уникальный констрейнт сработал → no-op
+note right of FIN : Повтор не приводит\nк двойному списанию
+deactivate FIN
+
+== Сценарий 4: Retry с экспоненциальной задержкой (async, вне hot path) ==
+
+BID -> KAFKA : publish (попытка 1)
+KAFKA --> BID : недоступен
+BID -> BID : буфер + backoff: delay = base*2^n ± jitter
+BID -> KAFKA : publish (попытка 2, позже)
+KAFKA --> BID : ok
+note over BID, KAFKA
+  Retry только для идемпотентных async-операций.
+  На hot path retry НЕ применяется.
+end note
+
+@enduml

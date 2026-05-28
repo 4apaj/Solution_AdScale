@@ -1,0 +1,80 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+
+title C4 Container Diagram — AdScale (целевая архитектура)
+
+' ====================== Акторы и внешние системы ======================
+Person(advertiser, "Рекламодатель", "Управляет кампаниями, бюджетами и ставками")
+Person_Ext(endUser, "Пользователь сайта/приложения", "Просматривает рекламу, кликает по баннерам")
+
+System_Ext(dspPartner1, "DSP-партнёр (новый)", "Bid requests/responses по OpenRTB")
+System_Ext(dspPartnerN, "Другие DSP-площадки", "Мультиплатформенная интеграция (FR-11)")
+System_Ext(paymentGateway, "Платёжный шлюз", "Пополнение рекламных бюджетов")
+System_Ext(cdn, "CDN", "Доставка статических объявления, multi-region")
+
+' ====================== Точка входа ======================
+Container(apiGateway, "API Gateway", "Envoy / Kong", "Единая точка входа: маршрутизация, аутентификация, rate limiting, TLS, поддержка нескольких DSP") <<Infra>>
+
+' ====================== Шина событий и кэш ======================
+ContainerQueue(kafka, "Apache Kafka", "Kafka", "Шина событий: показы, клики, биллинговые события, изменения кампаний. Развязка producer/consumer, буферизация пиков") <<Infra>>
+ContainerDb(redis, "Redis", "Redis Cluster", "Кэш горячих данных: таргетинг, кампании, остатки бюджета. Проекции CQRS для hot path") <<Infra>>
+
+' ====================== Hot path сервисы ======================
+System_Boundary(hotpath, "Hot Path (критичный, SLA ≤ 80 ms)") {
+    Container(biddingService, "Bidding Service", "C++ / Go", "Приём bid request, таргетинг, аукцион, выбор победителя. Горизонтально масштабируется") <<Critical Path>>
+    Container(deliveryService, "Delivery Service", "Node.js / Go", "Формирование объявлений (HTML/JS), сборка response")
+}
+
+' ====================== Доменные сервисы ======================
+System_Boundary(domain, "Доменные сервисы") {
+    Container(statsService, "Stats / Event Processing", "Python / Go", "Потребление событий из Kafka, агрегация, батч-запись")
+    Container(financialService, "Financial Service", "Go", "Списания, счета, балансы, защита от overspend. Строгая согласованность")
+    Container(analyticsService, "Analytics Service", "Python", "Отчёты и аналитика для рекламодателей (OLAP)")
+    Container(campaignService, "Campaign / Advertiser Service", "Node.js / Go", "Управление кампаниями, бюджетами, ставками (CRUD)")
+    Container(dashboard, "Advertiser Dashboard", "React / Node.js", "Web UI рекламодателя")
+}
+
+' ====================== Базы данных (database per service) ======================
+
+ContainerDb(clickEventsDb, "Events Store", "ClickHouse", "Агрегаты показов/кликов, time-series") 
+ContainerDb(finDb, "Financial DB", "PostgreSQL (HA)", "Транзакции, балансы — строгая согласованность")
+ContainerDb(analyticsDb, "Analytics DB", "ClickHouse / Read-replica", "Витрины и отчёты (OLAP)")
+ContainerDb(campaignDb, "Campaign DB", "PostgreSQL (HA)", "Кампании, ставки, настройки")
+
+' ====================== Связи: вход ======================
+Rel(dspPartner1, apiGateway, "Bid requests / responses", "HTTPS / OpenRTB")
+Rel(dspPartnerN, apiGateway, "Bid requests / responses", "HTTPS / OpenRTB")
+Rel(advertiser, dashboard, "Управление кампаниями", "HTTPS")
+Rel(endUser, cdn, "Загрузка объявлений", "HTTPS")
+Rel(endUser, apiGateway, "Показы / клики", "HTTPS")
+
+Rel(apiGateway, biddingService, "Маршрутизация bid requests", "gRPC / HTTP")
+Rel(apiGateway, campaignService, "API кабинета", "HTTPS / REST")
+Rel(apiGateway, analyticsService, "Запросы отчётов", "HTTPS / REST")
+Rel(dashboard, apiGateway, "REST API", "HTTPS")
+
+' ====================== Hot path ======================
+Rel(biddingService, redis, "Чтение горячих данных", "RESP / async")
+Rel(biddingService, deliveryService, "Победитель аукциона", "gRPC")
+Rel(deliveryService, cdn, "Объявления", "HTTPS")
+
+' ====================== События ======================
+Rel(deliveryService, kafka, "Публикация показов/кликов", "async / produce")
+Rel(biddingService, kafka, "События аукциона", "async / produce")
+Rel(kafka, statsService, "Потребление событий", "consume")
+Rel(kafka, financialService, "Потребление биллинговых событий", "consume")
+Rel(campaignService, kafka, "Изменения кампаний/бюджетов", "produce")
+Rel(kafka, redis, "Обновление проекций (CQRS)", "consume → cache")
+
+' ====================== Хранилища ======================
+Rel(statsService, clickEventsDb, "Батч-запись агрегатов", "bulk insert")
+Rel(financialService, finDb, "Транзакции / балансы", "SQL")
+Rel(analyticsService, analyticsDb, "OLAP-запросы", "SQL")
+Rel(campaignService, campaignDb, "CRUD", "SQL")
+Rel(campaignService, paymentGateway, "Пополнение бюджета", "HTTPS / REST")
+Rel(statsService, analyticsDb, "Витрины для отчётов", "ETL")
+
+@enduml

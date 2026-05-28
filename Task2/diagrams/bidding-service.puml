@@ -1,0 +1,55 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+
+title C4 Component Diagram — Bidding Service 
+
+' ====================== Внешние ======================
+System_Ext(dsp, "DSP-партнёр", "Bid requests/responses по OpenRTB")
+Container(gateway, "API Gateway", "Envoy", "TLS, mTLS-auth, rate limit, routing, circuit breaker, latency-метрики")
+
+' ====================== Внутренние компоненты Bidding ======================
+Container_Boundary(bidding, "Bidding Service") {
+    Component(rtbAdapter, "RTB Adapter", "gRPC/OpenRTB", "Валидация запроса, маппинг OpenRTB")
+    Component(candidateSelector, "Candidate Selector", "таргетинг", "Подбор кандидатов: пересечение индексов таргетинга в Redis")
+    Component(auctionEngine, "Auction Engine", "бизнес-правила", "Взвешивание ставок, выбор победителя")
+    Component(budgetGuard, "Budget Guard", "pre-bid check", "Проверка остатка бюджета, атомарный DECRBY, генерация win_token")
+    Component(fallbackMgr, "Fallback Manager", "resilience", "Local in-memory cache, дефолтные ставки")
+    Component(cbreaker, "Circuit Breaker / Bulkhead", "resilience", "Защита вызовов Redis/Delivery, изоляция пулов")
+    Component(eventPublisher, "Event Publisher", "Kafka producer", "Неблокирующая публикация событий, локальный буфер, retry+backoff")
+}
+
+' ====================== Инфраструктура и сервисы ======================
+ContainerDb(redis, "Redis", "Redis Cluster", "Горячие данные: таргетинг, кампании, остатки бюджета, идемпотентность win_token")
+Container(delivery, "Delivery Service", "gRPC", "Рендеринг объявления победителя")
+ContainerQueue(kafka, "Apache Kafka", "Kafka", "auction/impression/click events")
+Container(campaign, "Campaign Service", "REST", "Источник истины по кампаниям (CRUD)")
+Container(stats, "Stats Service", "consumer", "Агрегация событий")
+Container(financial, "Financial Service", "consumer", "Идемпотентное списание по win_token")
+
+' ====================== Связи: вход (hot path) ======================
+Rel(dsp, gateway, "OpenRTB bid request", "HTTPS/JSON")
+Rel(gateway, rtbAdapter, "RunAuction", "gRPC/HTTP2")
+Rel(rtbAdapter, candidateSelector, "параметры запроса", "internal")
+Rel(candidateSelector, cbreaker, "чтение через защиту", "internal")
+Rel(cbreaker, redis, "подбор кандидатов / бюджет", "RESP")
+Rel(candidateSelector, auctionEngine, "кандидаты", "internal")
+Rel(auctionEngine, budgetGuard, "победитель -> резерв бюджета", "internal")
+Rel(budgetGuard, redis, "DECRBY budget / SET win_token", "RESP")
+Rel(auctionEngine, cbreaker, "запрос объявления пользователя", "internal")
+Rel(cbreaker, delivery, "BuildCreative", "gRPC")
+Rel(rtbAdapter, fallbackMgr, "при деградации", "internal")
+
+' ====================== Связи: async ======================
+Rel(rtbAdapter, eventPublisher, "событие после ответа", "internal")
+Rel(eventPublisher, kafka, "publish (fire-and-forget)", "async produce")
+Rel(delivery, kafka, "impression/click events", "async produce")
+Rel(kafka, stats, "consume", "consume")
+Rel(kafka, financial, "consume (idempotent)", "consume")
+Rel(kafka, redis, "CQRS-проекции кампаний -> кэш", "consume->cache")
+Rel(campaign, kafka, "изменения кампаний/бюджетов", "produce")
+
+
+@enduml

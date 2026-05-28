@@ -1,0 +1,44 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_TOP_DOWN()
+
+title Диаграмма данных - Database per Service (AdScale TO-BE)
+
+' ====================== Сервисы ======================
+Container(bidding, "Bidding Service", "C++/Go", "Hot path: подбор кандидатов, аукцион, бюджет-резерв")
+Container(campaign, "Campaign Service", "Go/Node", "CRUD кампаний, ставок, таргетинга (источник истины)")
+Container(stats, "Stats Service", "Python/Go", "Потребление событий, агрегация, запись")
+Container(analytics, "Analytics Service", "Python", "Отчёты и дашборды (OLAP, read)")
+Container(financial, "Financial Service", "Go", "Списания, счета, балансы (ACID)")
+
+' ====================== Шина ======================
+ContainerQueue(kafka, "Apache Kafka", "Kafka", "impression/click/auction.events, campaign.changes, billing.events") <<Infra>>
+
+' ====================== Хранилища (database per service) ======================
+ContainerDb(redis, "Redis Cluster", "Redis", "Bidding: проекции кампаний, бюджет (DECRBY), таргетинг (SET), win_token. Шард по campaign_id") <<Cache>>
+ContainerDb(campaignDb, "Campaign DB", "PostgreSQL (Master-Slave)", "Кампании, объявления, таргетинг. 1 master + N replicas")
+ContainerDb(statsDb, "Events Store", "ClickHouse (шарды+реплики)", "Сырые события и агрегаты. Шард: время + campaign_id")
+ContainerDb(analyticsDb, "Analytics Store", "ClickHouse (read-replicas)", "Витрины и материализации для отчётов")
+ContainerDb(finDb, "Financial DB", "PostgreSQL (sync standby)", "Балансы, транзакции, счета. Строгий ACID, PITR")
+
+' ====================== Связи: владение данными ======================
+Rel(bidding, redis, "read проекций / DECRBY бюджета", "RESP")
+Rel(campaign, campaignDb, "CRUD (write на master, read с replica)", "SQL")
+Rel(stats, statsDb, "батч-запись агрегатов", "bulk insert")
+Rel(analytics, analyticsDb, "тяжёлые OLAP-запросы", "SQL (read)")
+Rel(financial, finDb, "ACID-транзакции", "SQL")
+
+' ====================== Связи: события и CQRS ======================
+Rel(campaign, kafka, "campaign.changes (CQRS write-side)", "produce")
+Rel(kafka, redis, "проекции в кэш (cache-projector)", "consume->cache")
+Rel(bidding, kafka, "auction/impression events", "produce (async)")
+Rel(kafka, stats, "consume (cg-stats)", "consume")
+Rel(kafka, financial, "consume billing (cg-financial, идемпотентно)", "consume")
+Rel(stats, analyticsDb, "построение витрин (CQRS read-side)", "ETL")
+Rel(statsDb, analyticsDb, "репликация/материализация", "replication")
+Rel(finDb, financial, "read-replica для отчётов", "SQL (read)")
+
+
+@enduml

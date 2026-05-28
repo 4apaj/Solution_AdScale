@@ -1,0 +1,68 @@
+@startuml
+title Sequence - CQRS: изменение кампании -> проекция в кэш -> hot path
+
+autonumber
+skinparam responseMessageBelowArrow true
+
+actor "Рекламодатель" as ADV
+participant "Campaign Service\n(write-side)" as CAMP
+database "Campaign DB\n(PostgreSQL master)" as CDB
+queue "Kafka\ncampaign.changes\n(compacted)" as KAFKA
+participant "Cache Projector\n(cg-cache-projector)" as PROJ
+database "Redis\n(read-model)" as REDIS
+participant "Bidding Service\n(hot path)" as BID
+actor "DSP-партнёр" as DSP
+
+== Команда (write-side): изменение кампании ==
+
+ADV -> CAMP : изменить ставку/бюджет/таргетинг (REST)
+activate CAMP
+CAMP -> CDB : транзакция UPDATE (источник истины)
+activate CDB
+CDB --> CAMP : committed
+deactivate CDB
+CAMP -> KAFKA : publish campaign.changes\n(key=campaign_id, Avro)
+CAMP --> ADV : 200 OK
+deactivate CAMP
+
+note over KAFKA : Compaction: хранит последнее\nсостояние по каждому campaign_id
+
+== Проекция (read-side): обновление кэша ==
+
+KAFKA -> PROJ : consume campaign.changes
+activate PROJ
+PROJ -> PROJ : идемпотентное применение\n(по версии/ключу)
+PROJ -> REDIS : HSET campaign:{id} ...\nобновить SET targeting:*
+activate REDIS
+REDIS --> PROJ : OK (проекция обновлена)
+deactivate REDIS
+deactivate PROJ
+
+note over PROJ, REDIS
+  Event-driven инвалидация (точечная).
+  TTL - страховка от пропущенных событий.
+end note
+
+== Запрос (query): hot path читает готовую проекцию ==
+
+DSP -> BID : bid request (tmax<=80ms)
+activate BID
+BID -> REDIS : чтение campaign/targeting/budget
+activate REDIS
+REDIS --> BID : проекция (микросекунды, без JOIN, без PostgreSQL)
+deactivate REDIS
+BID -> REDIS : DECRBY budget:remaining (резерв)
+BID --> DSP : bid response
+deactivate BID
+
+note over BID : Hot path не обращается к PostgreSQL.\nЧтение/запись бюджета - атомарно в Redis.
+
+== Восстановление кэша (cold start / failover) ==
+
+PROJ -> KAFKA : replay campaign.changes с начала (compacted)
+activate PROJ
+PROJ -> REDIS : перестроить все проекции (rebuild read-model)
+deactivate PROJ
+note over PROJ, REDIS : Прогрев до приёма трафика\n(readiness probe держит трафик)
+
+@enduml
